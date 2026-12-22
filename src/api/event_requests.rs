@@ -83,6 +83,12 @@ impl<'a> EventBySlugRequest<'a> {
 /// every page, so a small `limit` returns nothing but zombies and no current event. The
 /// `end_date_min` floor drops them server-side while keeping a few minutes of slack, so the
 /// event that just ended — closed but not yet resolved — is still returned.
+///
+/// How much slack depends on the series. For a rotating crypto series the nominal `end_date`
+/// is the close, so minutes are enough. A daily series need not work that way: a daily
+/// temperature ladder keeps trading long after its nominal `end_date` has gone by, and a
+/// floor of minutes hides the day that is actually open. Such a caller sets
+/// `recently_ended_slack` to cover the gap.
 #[derive(TypedBuilder)]
 pub struct SeriesEventsRequest<'a> {
     /// Series slug (e.g. `"btc-up-or-down-hourly"`)
@@ -91,11 +97,15 @@ pub struct SeriesEventsRequest<'a> {
     /// Maximum number of events to return (default: 20).
     #[builder(default = 20)]
     pub limit: i32,
+    /// How far back the `end_date_min` floor reaches (default: 10 minutes). Raise it for a
+    /// series whose books stay open past the nominal `end_date`.
+    #[builder(default = RECENTLY_ENDED_SLACK)]
+    pub recently_ended_slack: chrono::TimeDelta,
 }
 
-/// How far back the `end_date_min` floor reaches, so an event that has ended but not yet
-/// resolved stays in the result while long-dead never-closed events are filtered out.
-const RECENTLY_ENDED_SLACK: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
+/// Default floor: enough that an event which has ended but is not yet resolved stays in the
+/// result, while long-dead never-closed events are filtered out.
+pub const RECENTLY_ENDED_SLACK: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
 
 impl<'a> SeriesEventsRequest<'a> {
     /// Execute the request and return events ordered by end date ascending
@@ -126,7 +136,7 @@ impl<'a> SeriesEventsRequest<'a> {
         req.add_arg("closed".to_string(), "false".to_string());
         req.add_arg(
             "end_date_min".to_string(),
-            (chrono::Utc::now() - RECENTLY_ENDED_SLACK)
+            (chrono::Utc::now() - self.recently_ended_slack)
                 .format("%Y-%m-%dT%H:%M:%SZ")
                 .to_string(),
         );
