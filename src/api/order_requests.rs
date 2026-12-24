@@ -203,6 +203,7 @@ impl<'a> LimitOrderRequest<'a> {
             .side(self.side)
             .neg_risk(self.neg_risk)
             .order_type(self.order_type)
+            .signature_type(i32::from(self.signer.signature_type.as_u8()))
             .build();
 
         // Validate order before returning
@@ -316,6 +317,7 @@ impl<'a> LimitOrderRequest<'a> {
 /// # }
 /// ```
 #[derive(TypedBuilder)]
+#[must_use]
 pub struct CancelOrderRequest<'a> {
     /// The account that placed the order
     pub signer: &'a Account,
@@ -324,19 +326,43 @@ pub struct CancelOrderRequest<'a> {
     pub order_id: &'a str,
 }
 
+/// The exchange's answer to a cancel. It answers HTTP 200 either way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelOutcome {
+    Canceled,
+    /// Not cancelled, with the exchange's reason (already filled, already cancelled…).
+    NotCanceled(String),
+}
+
+impl CancelOutcome {
+    fn parse(body: &str, order_id: &str) -> Result<Self> {
+        #[derive(serde::Deserialize)]
+        struct Reply {
+            canceled: Vec<String>,
+            #[serde(default)]
+            not_canceled: std::collections::HashMap<String, String>,
+        }
+        let reply: Reply = serde_json::from_str(body).map_err(|e| crate::SerializationError::JsonDeserialize {
+            message: e.to_string(),
+            raw_response: body.to_string(),
+        })?;
+        if reply.canceled.iter().any(|id| id.eq_ignore_ascii_case(order_id)) {
+            return Ok(Self::Canceled);
+        }
+        let reason = reply.not_canceled.into_values().next();
+        Ok(Self::NotCanceled(reason.unwrap_or_else(|| "no reason given".to_string())))
+    }
+}
+
 impl<'a> CancelOrderRequest<'a> {
     /// Executes the cancel order request.
-    ///
-    /// # Returns
-    ///
-    /// Returns `Ok(String)` with the API response on success, or an error on failure.
     ///
     /// # Errors
     ///
     /// Returns an error if:
     /// * The HTTP request fails
     /// * The API returns an error response
-    pub async fn execute(&self) -> Result<String> {
+    pub async fn execute(&self) -> Result<CancelOutcome> {
         let request_path = CANCEL;
         let callable_url = format!("{}{}", CLOB_API, request_path);
 
@@ -367,7 +393,7 @@ impl<'a> CancelOrderRequest<'a> {
             );
         }
 
-        handle_api_response(response, &callable_url).await
+        CancelOutcome::parse(&handle_api_response(response, &callable_url).await?, self.order_id)
     }
 }
 
@@ -407,6 +433,9 @@ pub async fn get_order_by_id(signer: &Account, order_id: &str) -> Result<OrderSt
 
     let response_text =
         send_authed_text(signer, Method::Get, &signed_path, &callable_url, "", "").await?;
+    if response_text.trim() == "null" {
+        return Err(crate::ApiError::NotFound { url: callable_url, resource: format!("order {order_id}") }.into());
+    }
 
     serde_json::from_str(&response_text).map_err(|e| {
         crate::SerializationError::JsonDeserialize {
@@ -589,6 +618,41 @@ mod tests {
             builder_api_secret: None,
             builder_api_passphrase: None,
             signature_type: crate::api::relayer::SignatureType::default(),
+        }
+    }
+
+    #[test]
+    fn a_200_that_cancelled_nothing_is_not_a_cancel() {
+        assert_eq!(
+            CancelOutcome::parse(r#"{"canceled":["0xab"],"not_canceled":{}}"#, "0xAB").unwrap(),
+            CancelOutcome::Canceled
+        );
+        assert_eq!(
+            CancelOutcome::parse(r#"{"canceled":[],"not_canceled":{"0xab":"already matched"}}"#, "0xab").unwrap(),
+            CancelOutcome::NotCanceled("already matched".into())
+        );
+        assert!(CancelOutcome::parse("ok", "0xab").is_err(), "an unreadable answer proves nothing");
+    }
+
+    #[tokio::test]
+    async fn build_signs_with_the_accounts_wallet_type() {
+        use crate::api::relayer::SignatureType;
+        for kind in [SignatureType::Eoa, SignatureType::PolyProxy, SignatureType::GnosisSafe] {
+            let account = Account { signature_type: kind, ..test_account() };
+            let order = LimitOrderRequest::builder()
+                .signer(&account)
+                .token_id("123")
+                .price(Decimal::new(50, 2))
+                .size(Decimal::from(10))
+                .side(Side::Buy)
+                .order_type(OrderType::FOK)
+                .expiration(0)
+                .neg_risk(false)
+                .build()
+                .build()
+                .await
+                .unwrap();
+            assert_eq!(order.signature_type, i32::from(kind.as_u8()));
         }
     }
 

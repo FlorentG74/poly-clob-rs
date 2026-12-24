@@ -172,6 +172,15 @@ impl Order {
         })
     }
 
+    /// The id the exchange gives this order: its EIP-712 hash, known before it is sent.
+    ///
+    /// # Errors
+    ///
+    /// If a field cannot be encoded.
+    pub fn order_id(&self) -> Result<String> {
+        crate::api::auth::eip712_digest(self, &self.salt).map(|hash| hash.to_string())
+    }
+
     ///
     /// # Errors
     ///
@@ -312,6 +321,29 @@ mod tests {
                 .timestamp(TEST_TIMESTAMP)
                 .build()
         };
+    }
+
+    /// Known answers from the exchange contracts' own `hashOrder` (`eth_call` on Polygon).
+    #[test]
+    fn order_id_is_the_exchange_contracts_order_hash() {
+        for (neg_risk, want) in [
+            (false, "0x4ad8fa909130db42306ce340d261ace75cc477532e790e0bf98368889cf41d6b"),
+            (true, "0x7956de4b1ed386fa573e32bbd520c45dd8d90ac6d1e1aa461eb47fbc3372c35a"),
+        ] {
+            let order = Order::builder()
+                .maker(TEST_MAKER)
+                .signer(TEST_MAKER)
+                .token_id("12345")
+                .maker_amount(5_000_000u64)
+                .taker_amount(10_000_000u64)
+                .side(Side::Buy)
+                .order_type(OrderType::FOK)
+                .neg_risk(neg_risk)
+                .timestamp(TEST_TIMESTAMP)
+                .salt("123456789")
+                .build();
+            assert_eq!(order.order_id().unwrap(), want);
+        }
     }
 
     #[test]

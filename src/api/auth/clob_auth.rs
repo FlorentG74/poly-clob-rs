@@ -100,15 +100,12 @@ fn get_encoded_domain(eip712_struct: &dyn EIP712Struct) -> Result<B256> {
     Ok(keccak256(encoded_domain_full_bytes))
 }
 
+/// The EIP-712 digest a signature covers. For an order it is also the exchange's order id.
 ///
 /// # Errors
 ///
-/// If the account has no usable signing key, or signing fails.
-pub fn build_l1_signature(
-    eip712_struct: &dyn EIP712Struct,
-    salt: &str,
-    signer_pk: &str,
-) -> Result<String> {
+/// If a field of the struct cannot be encoded.
+pub fn eip712_digest(eip712_struct: &dyn EIP712Struct, salt: &str) -> Result<B256> {
     let encoded_domain = get_encoded_domain(eip712_struct)?;
 
     let message_value = eip712_struct.get_message_values(salt)?;
@@ -125,9 +122,19 @@ pub fn build_l1_signature(
         &encoded_message_full[..],
     ]
     .concat();
-    let eip712_hash = keccak256(&signable_bytes);
+    Ok(keccak256(&signable_bytes))
+}
 
-    log::trace!("Signable bytes: {:?}", signable_bytes);
+///
+/// # Errors
+///
+/// If the account has no usable signing key, or signing fails.
+pub fn build_l1_signature(
+    eip712_struct: &dyn EIP712Struct,
+    salt: &str,
+    signer_pk: &str,
+) -> Result<String> {
+    let eip712_hash = eip712_digest(eip712_struct, salt)?;
     log::trace!("Message hash: {:?}", eip712_hash);
 
     let wallet = PrivateKeySigner::from_str(signer_pk).map_err(|e| AuthError::InvalidPrivateKey {

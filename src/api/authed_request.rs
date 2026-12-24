@@ -15,6 +15,9 @@ use crate::api::response_handler::handle_api_response;
 use crate::models::Account;
 use crate::WebserviceRequest;
 
+/// Longest one attempt at placing or cancelling an order may take.
+const ORDER_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// HTTP verb for an authenticated CLOB request.
 #[derive(Clone, Copy)]
 pub enum Method {
@@ -59,6 +62,11 @@ pub async fn send_authed(
     salt: &str,
 ) -> Result<reqwest::Response> {
     let client = get_http_client(Some(url));
+    // Placing and cancelling hold up the trading loop, and both are safe to repeat.
+    let timeout = match method {
+        Method::Get => None,
+        Method::Post | Method::Delete => Some(ORDER_REQUEST_TIMEOUT),
+    };
     let l2_headers = build_l2_headers(signer, method.as_str(), sign_path, body, salt)?;
 
     let builder = match method {
@@ -70,10 +78,14 @@ pub async fn send_authed(
     .header(ACCEPT, "application/json")
     .headers(l2_headers);
 
-    let response = builder
-        .send()
-        .await
-        .map_err(|e| HttpError::from_reqwest(e, url.to_string()))?;
+    let builder = match timeout {
+        Some(t) => builder.timeout(t),
+        None => builder,
+    };
+    let response = builder.send().await.map_err(|e| match timeout {
+        Some(timeout) if e.is_timeout() && !e.is_connect() => HttpError::Timeout { url: url.to_string(), timeout },
+        _ => HttpError::from_reqwest(e, url.to_string()),
+    })?;
 
     Ok(response)
 }

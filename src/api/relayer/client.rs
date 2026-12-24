@@ -299,7 +299,7 @@ impl RelayerClient {
         // The relayer returns an array of transactions; take the first match
         let txns: Vec<RelayerTransaction> = serde_json::from_str(&body).map_err(|e| {
             SerializationError::JsonDeserialize {
-                message: format!("{} (raw: {})", e, &body[..body.len().min(200)]),
+                message: format!("{e} (raw: {body:.200})"),
                 raw_response: body.clone(),
             }
         })?;

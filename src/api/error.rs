@@ -150,6 +150,18 @@ impl ClobError {
         }
     }
 
+    /// Whether the exchange may have accepted the order despite this error: the request
+    /// was sent and no definite answer came back.
+    #[must_use]
+    pub fn may_have_landed(&self) -> bool {
+        match self {
+            ClobError::Http(HttpError::Connection { .. }) => false,
+            ClobError::Http(_) => true,
+            ClobError::Api(ApiError::ServerError { .. } | ApiError::DuplicateOrder { .. } | ApiError::OrderDelayed { .. }) => true,
+            _ => false,
+        }
+    }
+
     /// Returns the suggested retry delay, if this error is retryable.
     ///
     /// # Examples
