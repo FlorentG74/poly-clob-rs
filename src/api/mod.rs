@@ -56,28 +56,9 @@ pub mod position_requests;
 pub mod price_requests;
 pub mod relayer;
 pub mod response_handler;
+pub mod sort_direction;
 pub mod webservice_request;
 pub mod utils;
-
-/// Sort direction for requests (ascending or descending).
-#[derive(Debug, Clone, Copy)]
-pub enum SortDirection {
-    /// Ascending order
-    ASC,
-    /// Descending order
-    DESC,
-}
-
-impl SortDirection {
-    /// Returns the string representation for API requests.
-    #[must_use]
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            SortDirection::ASC => "ASC",
-            SortDirection::DESC => "DESC",
-        }
-    }
-}
 
 pub use auth::*;
 pub use activity_requests::*;
@@ -95,5 +76,6 @@ pub use market_requests::*;
 pub use order_requests::*;
 pub use orderbook_requests::*;
 pub use relayer::*;
+pub use sort_direction::SortDirection;
 pub use webservice_request::*;
 pub use utils::*;
