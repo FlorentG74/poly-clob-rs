@@ -220,52 +220,18 @@ pub async fn handle_api_response(response: Response, url: &str) -> Result<String
             }
             .into())
         }
-        // Server errors
-        StatusCode::INTERNAL_SERVER_ERROR => {
+        // All transient: on Polymarket's endpoints (notably POST /order) even a 500 is a
+        // server-side matching-engine hiccup, not a client fault — retryable, and callers
+        // degrade-and-skip rather than halt.
+        StatusCode::INTERNAL_SERVER_ERROR
+        | StatusCode::BAD_GATEWAY
+        | StatusCode::SERVICE_UNAVAILABLE
+        | StatusCode::GATEWAY_TIMEOUT => {
             let response_body = response.text().await.ok();
-            log::error!("Internal server error for {}", url);
+            log::error!("{status} for {url}");
 
             Err(ApiError::ServerError {
-                status: 500,
-                url: url.to_string(),
-                // Treat 500 as transient, like 502/503/504 below: on Polymarket's endpoints
-                // (notably POST /order) a 500 is a server-side matching-engine hiccup, not a
-                // client fault — retryable, and callers degrade-and-skip rather than halt.
-                is_transient: true,
-                response_body,
-            }
-            .into())
-        }
-        StatusCode::BAD_GATEWAY => {
-            let response_body = response.text().await.ok();
-            log::error!("Bad gateway for {}", url);
-
-            Err(ApiError::ServerError {
-                status: 502,
-                url: url.to_string(),
-                is_transient: true,
-                response_body,
-            }
-            .into())
-        }
-        StatusCode::SERVICE_UNAVAILABLE => {
-            let response_body = response.text().await.ok();
-            log::error!("Service unavailable for {}", url);
-
-            Err(ApiError::ServerError {
-                status: 503,
-                url: url.to_string(),
-                is_transient: true,
-                response_body,
-            }
-            .into())
-        }
-        StatusCode::GATEWAY_TIMEOUT => {
-            let response_body = response.text().await.ok();
-            log::error!("Gateway timeout for {}", url);
-
-            Err(ApiError::ServerError {
-                status: 504,
+                status: status.as_u16(),
                 url: url.to_string(),
                 is_transient: true,
                 response_body,

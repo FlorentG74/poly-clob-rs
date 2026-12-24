@@ -4,6 +4,8 @@
 //! with automatic retry logic and error handling.
 use crate::api::response_handler::handle_api_response;
 use reqwest::{Client, Method};
+use serde::de::DeserializeOwned;
+use std::time::Duration;
 
 use crate::models::{ApiResponse, DataApiPage, KeysetApiResponse};
 
@@ -110,88 +112,20 @@ pub async fn fetch_batch<T>(
         next_offset: i32,
     ) -> crate::Result<(i32, T)>
     where
-        T: for<'a> serde::Deserialize<'a> + ApiResponse,
+        T: DeserializeOwned + ApiResponse,
     {
         let callable_url = web_service_request.get_callable_url(next_offset);
 
-        log::debug!(
-            "Calling method: {} on url: {}",
-            web_service_request.method,
-            callable_url,
-        );
+        let ws_response: T = web_service_request.execute(client, &callable_url).await?;
+        let nb_results_retrieved = ws_response.nb_results() as i32;
+        log::debug!("Retrieved {:?} results", nb_results_retrieved);
 
-        const MAX_RETRIES: u32 = 3;
-        let mut attempt = 0u32;
-
-        loop {
-            let request = match web_service_request.method {
-                Method::GET => client.get(&callable_url),
-                Method::POST => {
-                    let req = client.post(&callable_url);
-                    if let Some(body) = web_service_request.get_body() {
-                        req.body(body)
-                    } else {
-                        req
-                    }
-                }
-                _ => {
-                    return Err(crate::ClobError::Validation(
-                        crate::ValidationError::InvalidParameter {
-                            parameter: "method".to_string(),
-                            reason: format!("Unsupported method: {}", web_service_request.method),
-                        },
-                    ));
-                }
-            };
-
-            let result: crate::Result<(i32, T)> = async {
-                let response = request
-                    .send()
-                    .await
-                    .map_err(|e| crate::HttpError::from_reqwest(e, &callable_url))?;
-
-                let response_text = handle_api_response(response, &callable_url).await?;
-
-                let ws_response: T = serde_json::from_str(&response_text).map_err(|e| {
-                    crate::ClobError::from(crate::SerializationError::JsonDeserialize {
-                        message: e.to_string(),
-                        raw_response: response_text.clone(),
-                    })
-                })?;
-
-                let nb_results_retrieved = ws_response.nb_results() as i32;
-                log::debug!("Retrieved {:?} results", nb_results_retrieved);
-
-                let new_offset = if nb_results_retrieved == web_service_request.get_limit() {
-                    next_offset + web_service_request.get_limit()
-                } else {
-                    -1
-                };
-
-                Ok((new_offset, ws_response))
-            }
-            .await;
-
-            match result {
-                Ok(v) => return Ok(v),
-                Err(e) if e.is_retryable() && attempt < MAX_RETRIES => {
-                    attempt += 1;
-                    let delay = e
-                        .retry_after()
-                        .unwrap_or(std::time::Duration::from_secs(2));
-                    log::warn!(
-                        "Transient error on attempt {}/{} for {}: {}. Retrying after {:?}",
-                        attempt,
-                        MAX_RETRIES,
-                        callable_url,
-                        e,
-                        delay
-                    );
-                    tokio::time::sleep(delay).await;
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        let new_offset = if nb_results_retrieved == web_service_request.get_limit() {
+            next_offset + web_service_request.get_limit()
+        } else {
+            -1
+        };
+        Ok((new_offset, ws_response))
     }
 
     /// Fetch a single item from API without pagination.
@@ -238,76 +172,49 @@ pub async fn fetch_batch<T>(
 /// deserialize into the expected shape.
 pub async fn fetch_one<T>(client: &Client, web_service_request: &WebserviceRequest) -> crate::Result<T>
     where
-        T: for<'a> serde::Deserialize<'a>,
+        T: DeserializeOwned,
     {
         let callable_url = web_service_request.get_callable_url(0);
-        log::debug!(
-            "Calling method: {} on url: {}",
-            web_service_request.method,
-            callable_url,
-        );
+        web_service_request.execute(client, &callable_url).await
+    }
 
+    /// Send this request to `url` and parse the reply, retrying transient failures.
+    async fn execute<T: DeserializeOwned>(&self, client: &Client, url: &str) -> crate::Result<T> {
         const MAX_RETRIES: u32 = 3;
-        let mut attempt = 0u32;
+        const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(2);
 
+        log::debug!("Calling method: {} on url: {url}", self.method);
+        let mut attempt = 0;
         loop {
-            let request = match web_service_request.method {
-                Method::GET => client.get(&callable_url),
-                Method::POST => {
-                    let req = client.post(&callable_url);
-                    if let Some(body) = web_service_request.get_body() {
-                        req.body(body)
-                    } else {
-                        req
-                    }
-                }
-                _ => {
-                    return Err(crate::ClobError::Validation(
-                        crate::ValidationError::InvalidParameter {
-                            parameter: "method".to_string(),
-                            reason: format!("Unsupported method: {}", web_service_request.method),
-                        },
-                    ));
-                }
-            };
-
-            let result: crate::Result<T> = async {
-                let response = request
-                    .send()
-                    .await
-                    .map_err(|e| crate::HttpError::from_reqwest(e, &callable_url))?;
-
-                let response_text = handle_api_response(response, &callable_url).await?;
-
-                serde_json::from_str::<T>(&response_text).map_err(|e| {
-                    crate::ClobError::from(crate::SerializationError::JsonDeserialize {
-                        message: e.to_string(),
-                        raw_response: response_text.clone(),
-                    })
-                })
-            }
-            .await;
-
-            match result {
-                Ok(v) => return Ok(v),
+            match self.execute_once(client, url).await {
                 Err(e) if e.is_retryable() && attempt < MAX_RETRIES => {
                     attempt += 1;
-                    let delay = e
-                        .retry_after()
-                        .unwrap_or(std::time::Duration::from_secs(2));
-                    log::warn!(
-                        "Transient error on attempt {}/{} for {}: {}. Retrying after {:?}",
-                        attempt,
-                        MAX_RETRIES,
-                        callable_url,
-                        e,
-                        delay
-                    );
+                    let delay = e.retry_after().unwrap_or(DEFAULT_RETRY_DELAY);
+                    log::warn!("Transient error on attempt {attempt}/{MAX_RETRIES} for {url}: {e}. Retrying after {delay:?}");
                     tokio::time::sleep(delay).await;
                 }
-                Err(e) => return Err(e),
+                result => return result,
             }
         }
+    }
+
+    async fn execute_once<T: DeserializeOwned>(&self, client: &Client, url: &str) -> crate::Result<T> {
+        let request = match (&self.method, self.get_body()) {
+            (&Method::GET, _) => client.get(url),
+            (&Method::POST, Some(body)) => client.post(url).body(body),
+            (&Method::POST, None) => client.post(url),
+            (method, _) => {
+                return Err(crate::ClobError::Validation(crate::ValidationError::InvalidParameter {
+                    parameter: "method".to_string(),
+                    reason: format!("Unsupported method: {method}"),
+                }));
+            }
+        };
+        let response = request.send().await.map_err(|e| crate::HttpError::from_reqwest(e, url))?;
+        let text = handle_api_response(response, url).await?;
+        serde_json::from_str(&text).map_err(|e| {
+            crate::SerializationError::JsonDeserialize { message: e.to_string(), raw_response: text }.into()
+        })
     }
 
     /// Build a URL for a keyset-paginated request.
@@ -388,81 +295,13 @@ pub async fn fetch_keyset<T>(
         cursor: Option<&str>,
     ) -> crate::Result<T>
     where
-        T: for<'a> serde::Deserialize<'a> + KeysetApiResponse,
+        T: DeserializeOwned + KeysetApiResponse,
     {
         let callable_url = web_service_request.get_keyset_url(cursor);
 
-        log::debug!(
-            "Calling keyset method: {} on url: {}",
-            web_service_request.method,
-            callable_url,
-        );
-
-        const MAX_RETRIES: u32 = 3;
-        let mut attempt = 0u32;
-
-        loop {
-            let request = match web_service_request.method {
-                Method::GET => client.get(&callable_url),
-                Method::POST => {
-                    let req = client.post(&callable_url);
-                    if let Some(body) = web_service_request.get_body() {
-                        req.body(body)
-                    } else {
-                        req
-                    }
-                }
-                _ => {
-                    return Err(crate::ClobError::Validation(
-                        crate::ValidationError::InvalidParameter {
-                            parameter: "method".to_string(),
-                            reason: format!("Unsupported method: {}", web_service_request.method),
-                        },
-                    ));
-                }
-            };
-
-            let result: crate::Result<T> = async {
-                let response = request
-                    .send()
-                    .await
-                    .map_err(|e| crate::HttpError::from_reqwest(e, &callable_url))?;
-
-                let response_text = handle_api_response(response, &callable_url).await?;
-
-                let ws_response: T = serde_json::from_str(&response_text).map_err(|e| {
-                    crate::ClobError::from(crate::SerializationError::JsonDeserialize {
-                        message: e.to_string(),
-                        raw_response: response_text.clone(),
-                    })
-                })?;
-
-                log::debug!("Keyset page: next_cursor={:?}", ws_response.next_cursor());
-
-                Ok(ws_response)
-            }
-            .await;
-
-            match result {
-                Ok(v) => return Ok(v),
-                Err(e) if e.is_retryable() && attempt < MAX_RETRIES => {
-                    attempt += 1;
-                    let delay = e
-                        .retry_after()
-                        .unwrap_or(std::time::Duration::from_secs(2));
-                    log::warn!(
-                        "Transient error on attempt {}/{} for {}: {}. Retrying after {:?}",
-                        attempt,
-                        MAX_RETRIES,
-                        callable_url,
-                        e,
-                        delay
-                    );
-                    tokio::time::sleep(delay).await;
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        let ws_response: T = web_service_request.execute(client, &callable_url).await?;
+        log::debug!("Keyset page: next_cursor={:?}", ws_response.next_cursor());
+        Ok(ws_response)
     }
 
     /// Fetch one page of a Data API v2 route.
@@ -482,7 +321,7 @@ pub async fn fetch_keyset<T>(
         cursor: Option<&str>,
     ) -> crate::Result<DataApiPage<T>>
     where
-        T: for<'a> serde::Deserialize<'a>,
+        T: DeserializeOwned,
     {
         let mut args = web_service_request.args.clone();
         if let Some(c) = cursor {
@@ -510,7 +349,7 @@ pub async fn fetch_keyset<T>(
         web_service_request: &WebserviceRequest,
     ) -> crate::Result<Vec<T>>
     where
-        T: for<'a> serde::Deserialize<'a>,
+        T: DeserializeOwned,
     {
         let mut rows = Vec::new();
         let mut cursor: Option<String> = None;

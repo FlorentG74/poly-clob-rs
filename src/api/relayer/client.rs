@@ -25,6 +25,7 @@ use crate::api::http_client::get_http_client;
 use alloy::primitives::Address;
 use alloy::signers::local::PrivateKeySigner;
 use hex;
+use serde::de::DeserializeOwned;
 use std::time::Duration;
 use typed_builder::TypedBuilder;
 
@@ -157,53 +158,9 @@ impl RelayerClient {
     /// If the request fails, the API returns a non-success status, or the body does not
     /// deserialize into the expected shape.
     pub async fn get_nonce_for_address(&self, address: &str) -> Result<u64> {
-        let tx_type_str = match self.tx_type {
-            RelayerTxType::Safe => "SAFE",
-            RelayerTxType::Proxy => "PROXY",
-        };
-
-        let url = format!(
-            "{}{}?address={}&type={}",
-            self.base_url, GET_NONCE, address, tx_type_str
-        );
-
-        let headers = build_builder_headers(&self.credentials, "GET", GET_NONCE, "")?;
-
-        let client = get_http_client(Some(&url));
-        let response = client
-            .get(&url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| HttpError::from_reqwest(e, &url))?;
-
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| HttpError::ReadBody {
-                url: url.clone(),
-                message: e.to_string(),
-            })?;
-
-        if !status.is_success() {
-            return Err(ApiError::UnexpectedStatus {
-                status: status.as_u16(),
-                url,
-                message: "get_nonce failed".to_string(),
-                response_body: body,
-            }
-            .into());
-        }
-
-        let nonce_response: NonceResponse = serde_json::from_str(&body).map_err(|e| {
-            SerializationError::JsonDeserialize {
-                message: e.to_string(),
-                raw_response: body.clone(),
-            }
-        })?;
-
-        Ok(nonce_response.nonce)
+        let query = format!("address={address}&type={}", self.tx_type_str());
+        let nonce: NonceResponse = self.get_json(GET_NONCE, &query, "get_nonce").await?;
+        Ok(nonce.nonce)
     }
 
     /// Check if the Safe/Proxy wallet is deployed.
@@ -213,44 +170,9 @@ impl RelayerClient {
     /// If the request fails, the API returns a non-success status, or the body does not
     /// deserialize into the expected shape.
     pub async fn get_deployed(&self, address: &str) -> Result<bool> {
-        let url = format!("{}{}?address={}", self.base_url, GET_DEPLOYED, address);
-
-        let headers = build_builder_headers(&self.credentials, "GET", GET_DEPLOYED, "")?;
-
-        let client = get_http_client(Some(&url));
-        let response = client
-            .get(&url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| HttpError::from_reqwest(e, &url))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = response
-                .text()
-                .await
-                .map_err(|e| HttpError::ReadBody {
-                    url: url.clone(),
-                    message: e.to_string(),
-                })?;
-            return Err(ApiError::UnexpectedStatus {
-                status: status.as_u16(),
-                url,
-                message: "get_deployed failed".to_string(),
-                response_body: body,
-            }
-            .into());
-        }
-
-        let deployed_response: DeployedResponse = response.json().await.map_err(|e| {
-            SerializationError::JsonDeserialize {
-                message: e.to_string(),
-                raw_response: String::new(),
-            }
-        })?;
-
-        Ok(deployed_response.deployed)
+        let deployed: DeployedResponse =
+            self.get_json(GET_DEPLOYED, &format!("address={address}"), "get_deployed").await?;
+        Ok(deployed.deployed)
     }
 
     /// Get a specific transaction by ID.
@@ -260,50 +182,9 @@ impl RelayerClient {
     /// If the request fails, the API returns a non-success status, or the body does not
     /// deserialize into the expected shape.
     pub async fn get_transaction(&self, transaction_id: &str) -> Result<RelayerTransaction> {
-        let url = format!(
-            "{}{}?id={}",
-            self.base_url, GET_TRANSACTION, transaction_id
-        );
-
-        let headers = build_builder_headers(&self.credentials, "GET", GET_TRANSACTION, "")?;
-
-        let client = get_http_client(Some(&url));
-        let response = client
-            .get(&url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| HttpError::from_reqwest(e, &url))?;
-
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| HttpError::ReadBody {
-                url: url.clone(),
-                message: e.to_string(),
-            })?;
-
-        if !status.is_success() {
-            return Err(ApiError::UnexpectedStatus {
-                status: status.as_u16(),
-                url,
-                message: format!("get_transaction failed: {}", body),
-                response_body: body,
-            }
-            .into());
-        }
-
-        log::debug!("get_transaction response: {}", body);
-
         // The relayer returns an array of transactions; take the first match
-        let txns: Vec<RelayerTransaction> = serde_json::from_str(&body).map_err(|e| {
-            SerializationError::JsonDeserialize {
-                message: format!("{e} (raw: {body:.200})"),
-                raw_response: body.clone(),
-            }
-        })?;
-
+        let txns: Vec<RelayerTransaction> =
+            self.get_json(GET_TRANSACTION, &format!("id={transaction_id}"), "get_transaction").await?;
         txns.into_iter().next().ok_or_else(|| {
             RelayerError::TransactionFailed {
                 state: "NOT_FOUND".to_string(),
@@ -320,43 +201,7 @@ impl RelayerClient {
     /// If the request fails, the API returns a non-success status, or the body does not
     /// deserialize into the expected shape.
     pub async fn get_transactions(&self) -> Result<Vec<RelayerTransaction>> {
-        let url = format!("{}{}", self.base_url, GET_TRANSACTIONS);
-
-        let headers = build_builder_headers(&self.credentials, "GET", GET_TRANSACTIONS, "")?;
-
-        let client = get_http_client(Some(&url));
-        let response = client
-            .get(&url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| HttpError::from_reqwest(e, &url))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = response
-                .text()
-                .await
-                .map_err(|e| HttpError::ReadBody {
-                    url: url.clone(),
-                    message: e.to_string(),
-                })?;
-            return Err(ApiError::UnexpectedStatus {
-                status: status.as_u16(),
-                url,
-                message: "get_transactions failed".to_string(),
-                response_body: body,
-            }
-            .into());
-        }
-
-        response.json().await.map_err(|e| {
-            SerializationError::JsonDeserialize {
-                message: e.to_string(),
-                raw_response: String::new(),
-            }
-            .into()
-        })
+        self.get_json(GET_TRANSACTIONS, "", "get_transactions").await
     }
 
     /// Get relay payload for proxy transactions.
@@ -368,52 +213,8 @@ impl RelayerClient {
     /// If the request fails, the API returns a non-success status, or the body does not
     /// deserialize into the expected shape.
     pub async fn get_relay_payload(&self, address: &str) -> Result<RelayPayloadResponse> {
-        let tx_type_str = match self.tx_type {
-            RelayerTxType::Safe => "SAFE",
-            RelayerTxType::Proxy => "PROXY",
-        };
-
-        let url = format!(
-            "{}{}?address={}&type={}",
-            self.base_url, GET_RELAY_PAYLOAD, address, tx_type_str
-        );
-
-        let headers = build_builder_headers(&self.credentials, "GET", GET_RELAY_PAYLOAD, "")?;
-
-        let client = get_http_client(Some(&url));
-        let response = client
-            .get(&url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| HttpError::from_reqwest(e, &url))?;
-
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| HttpError::ReadBody {
-                url: url.clone(),
-                message: e.to_string(),
-            })?;
-
-        if !status.is_success() {
-            return Err(ApiError::UnexpectedStatus {
-                status: status.as_u16(),
-                url,
-                message: "get_relay_payload failed".to_string(),
-                response_body: body,
-            }
-            .into());
-        }
-
-        serde_json::from_str(&body).map_err(|e| {
-            SerializationError::JsonDeserialize {
-                message: e.to_string(),
-                raw_response: body.clone(),
-            }
-            .into()
-        })
+        let query = format!("address={address}&type={}", self.tx_type_str());
+        self.get_json(GET_RELAY_PAYLOAD, &query, "get_relay_payload").await
     }
 
     /// Submit transactions to the relayer.
@@ -542,42 +343,7 @@ impl RelayerClient {
             serde_json::to_string_pretty(&req).unwrap_or_default()
         );
 
-        let url = format!("{}{}", self.base_url, SUBMIT_TRANSACTION);
-        let headers =
-            build_builder_headers(&self.credentials, "POST", SUBMIT_TRANSACTION, &body)?;
-
-        let client = get_http_client(Some(&url));
-        let response = client
-            .post(&url)
-            .headers(headers)
-            .header("Content-Type", "application/json")
-            .body(body.clone())
-            .send()
-            .await
-            .map_err(|e| HttpError::from_reqwest(e, &url))?;
-
-        let status = response.status();
-        let body_text = response
-            .text()
-            .await
-            .map_err(|e| HttpError::ReadBody {
-                url: url.clone(),
-                message: e.to_string(),
-            })?;
-
-        if !status.is_success() {
-            log::error!("Submit Safe failed with status {}: {}", status, body_text);
-            return Err(ApiError::UnexpectedStatus {
-                status: status.as_u16(),
-                url,
-                message: format!("submit_safe failed: {}", body_text),
-                response_body: body_text,
-            }
-            .into());
-        }
-
-        log::info!("Submit Safe response: {}", body_text);
-        Self::parse_submit_response(&body_text)
+        self.post_submission(body, "submit_safe").await
     }
 
     /// Submit a Proxy transaction to the relayer using GSN v1 signing.
@@ -695,42 +461,71 @@ impl RelayerClient {
             serde_json::to_string_pretty(&req).unwrap_or_default()
         );
 
-        let url = format!("{}{}", self.base_url, SUBMIT_TRANSACTION);
-        let headers =
-            build_builder_headers(&self.credentials, "POST", SUBMIT_TRANSACTION, &body)?;
+        self.post_submission(body, "submit_proxy").await
+    }
 
-        let client = get_http_client(Some(&url));
-        let response = client
+    fn tx_type_str(&self) -> &'static str {
+        match self.tx_type {
+            RelayerTxType::Safe => "SAFE",
+            RelayerTxType::Proxy => "PROXY",
+        }
+    }
+
+    /// `GET path?query` with builder auth (which signs the path alone), parsed as `T`.
+    /// `what` names the call in an error.
+    async fn get_json<T: DeserializeOwned>(&self, path: &str, query: &str, what: &str) -> Result<T> {
+        let mut url = format!("{}{path}", self.base_url);
+        if !query.is_empty() {
+            url.push('?');
+            url.push_str(query);
+        }
+        let headers = build_builder_headers(&self.credentials, "GET", path, "")?;
+        let request = get_http_client(Some(&url)).get(&url).headers(headers);
+        let body = Self::send(request, url, what).await?;
+        log::debug!("{what} response: {body}");
+        serde_json::from_str(&body).map_err(|e| {
+            SerializationError::JsonDeserialize {
+                message: format!("{what}: {e} (raw: {body:.200})"),
+                raw_response: body,
+            }
+            .into()
+        })
+    }
+
+    /// Post a signed submission and read the transaction it created.
+    async fn post_submission(&self, body: String, what: &str) -> Result<RelayerTransactionResponse> {
+        let url = format!("{}{}", self.base_url, SUBMIT_TRANSACTION);
+        let headers = build_builder_headers(&self.credentials, "POST", SUBMIT_TRANSACTION, &body)?;
+        let request = get_http_client(Some(&url))
             .post(&url)
             .headers(headers)
             .header("Content-Type", "application/json")
-            .body(body.clone())
-            .send()
+            .body(body);
+        let reply = Self::send(request, url, what)
             .await
-            .map_err(|e| HttpError::from_reqwest(e, &url))?;
+            .inspect_err(|e| log::error!("{what} failed: {e}"))?;
+        log::info!("{what} response: {reply}");
+        Self::parse_submit_response(&reply)
+    }
 
+    /// The body of a successful reply; any other status is an error carrying the body.
+    async fn send(request: reqwest::RequestBuilder, url: String, what: &str) -> Result<String> {
+        let response = request.send().await.map_err(|e| HttpError::from_reqwest(e, &url))?;
         let status = response.status();
-        let body_text = response
+        let body = response
             .text()
             .await
-            .map_err(|e| HttpError::ReadBody {
-                url: url.clone(),
-                message: e.to_string(),
-            })?;
-
-        if !status.is_success() {
-            log::error!("Submit Proxy failed with status {}: {}", status, body_text);
-            return Err(ApiError::UnexpectedStatus {
-                status: status.as_u16(),
-                url,
-                message: format!("submit_proxy failed: {}", body_text),
-                response_body: body_text,
-            }
-            .into());
+            .map_err(|e| HttpError::ReadBody { url: url.clone(), message: e.to_string() })?;
+        if status.is_success() {
+            return Ok(body);
         }
-
-        log::info!("Submit Proxy response: {}", body_text);
-        Self::parse_submit_response(&body_text)
+        Err(ApiError::UnexpectedStatus {
+            status: status.as_u16(),
+            url,
+            message: format!("{what} failed: {body}"),
+            response_body: body,
+        }
+        .into())
     }
 
     /// Parse a submit response from the relayer, handling different field naming conventions.
